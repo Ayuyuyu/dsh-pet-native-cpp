@@ -7,6 +7,7 @@ Window g_root = 0;
 GLuint g_prog = 0;
 XVisualInfo* g_visual = nullptr;
 bool g_visualOwned = false;
+GLXFBConfig g_fbConfig = nullptr;
 Colormap g_cmap = 0;
 GLXContext g_shareCtx = nullptr;
 bool g_hasCompositor = false;

@@ -66,15 +66,13 @@ bool Open(DecodeState& d, const std::string& path, int outW, int outH) {
   d.bgra.assign(bytes, 0);
   d.bgraBack.assign(bytes, 0);
 
-  // YUVA420P → BGRA 由 sws 一次完成，RGB 与 alpha 共用 BILINEAR 插值，
-  // 边缘天然平滑；不要再单独覆盖 alpha 平面。回退到内置 vp9 时源是
-  // yuv420p，按解码器实际 pix_fmt 建缩放器，避免读不存在的第 4 个平面。
-  const AVPixelFormat src_fmt = d.codec->pix_fmt != AV_PIX_FMT_NONE
-                                    ? d.codec->pix_fmt
-                                    : AV_PIX_FMT_YUVA420P;
-  d.sws.reset(sws_getContext(d.srcW, d.srcH, src_fmt, d.videoW, d.videoH,
-                             AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr,
-                             nullptr));
+  // WebM 的 VP9 alpha 必须走 YUVA420P：libvpx-vp9 的 codec->pix_fmt 报的是
+  // yuv420p（alpha 在 side data），实际解码帧才是 yuva420p。若按 codec->pix_fmt
+  // 建 sws，alpha 平面不会被读取，输出 BGRA 的 alpha 恒为 255，透明区变黑块。
+  // 素材必须带 alpha（项目前提），所以这里固定用 YUVA420P。
+  d.sws.reset(sws_getContext(d.srcW, d.srcH, AV_PIX_FMT_YUVA420P, d.videoW,
+                             d.videoH, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr,
+                             nullptr, nullptr));
   if (!d.sws) return false;
 
   d.pkt.reset(av_packet_alloc());

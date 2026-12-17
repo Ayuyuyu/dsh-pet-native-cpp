@@ -17,6 +17,7 @@
 #include "core/mask.h"
 #include "core/physics.h"
 #include "core/util.h"
+#include "platform/linux/linux_clip_pool.h"
 #include "platform/linux/linux_render.h"
 #include "platform/linux/linux_util.h"
 
@@ -153,24 +154,19 @@ void ApplyInputShape(Pet& pet) {
   }
   if (rects.empty()) {
     // 全透明帧必须清空输入/可见形状，否则沿用上一帧区域，
-    // 出现「看不见却点得到」。None 是指 0 号 Pixmap，表示空形状。
-    XShapeCombineMask(g_dpy, pet.win, ShapeInput, 0, 0, None, ShapeSet,
-                      Unsorted);
-    if (!g_hasCompositor) {
-      XShapeCombineMask(g_dpy, pet.win, ShapeBounding, 0, 0, None, ShapeSet,
-                        Unsorted);
-    }
+    // 出现「看不见却点得到」，或残留不透明背景。None 是 0 号 Pixmap。
+    XShapeCombineMask(g_dpy, pet.win, ShapeInput, 0, 0, None, ShapeSet);
+    XShapeCombineMask(g_dpy, pet.win, ShapeBounding, 0, 0, None, ShapeSet);
     XFlush(g_dpy);
     return;
   }
   XShapeCombineRectangles(g_dpy, pet.win, ShapeInput, 0, 0, rects.data(),
                           static_cast<int>(rects.size()), ShapeSet, Unsorted);
-  // 没有合成器时 ARGB 不被混合，必须用 Bounding 形状裁出可见区域。
-  if (!g_hasCompositor) {
-    XShapeCombineRectangles(g_dpy, pet.win, ShapeBounding, 0, 0, rects.data(),
-                            static_cast<int>(rects.size()), ShapeSet,
-                            Unsorted);
-  }
+  // 始终裁剪可见区域：部分合成器/Xwayland 下 GLX 32 位 visual 并没有真正的
+  // alpha 通道，仅靠 ARGB 混合会露出整块不透明背景（实测为黑块）。
+  XShapeCombineRectangles(g_dpy, pet.win, ShapeBounding, 0, 0, rects.data(),
+                          static_cast<int>(rects.size()), ShapeSet,
+                          Unsorted);
   XFlush(g_dpy);
 }
 
@@ -194,7 +190,6 @@ void ApplySizeAll(int delta) {
     p->bodyT = 0;
     p->bodyR = targetW;
     p->bodyB = targetH;
-    p->texW = p->texH = 0;  // 尺寸变了，纹理必须重建
     XResizeWindow(g_dpy, p->win, targetW, targetH);
     // 尺寸变了，工作区约束和补偿量要重算。
     MovePetTo(*p, p->posX, p->posY);
@@ -202,6 +197,7 @@ void ApplySizeAll(int delta) {
     p->forceRegionFrames = 4;  // 固定几帧即可，整段帧数会让节流永远失效
     Log("pet{} resize {}% {}x{}", p->index, percent, targetW, targetH);
   }
+  linuxclips::ResizeAll(targetW, targetH);
   XFlush(g_dpy);
 }
 
@@ -212,8 +208,10 @@ namespace {
 // 掩码 / 可见区域 / 区域矩形：平台无关计算放在 core；
 // 切段/缩放后强制几帧，之后按 2% 阈值节流，形状完全相同时跳过 XShape。
 void UpdateMaskAndShape(Pet& pet) {
-  if (pet.dec.videoW <= 0 || pet.dec.videoH <= 0 || pet.dec.bgra.empty()) return;
-  BuildMask(pet.dec.bgra.data(), pet.dec.videoW, pet.dec.videoH, pet.windowW,
+  if (pet.clip == nullptr) return;
+  const auto& dec = pet.clip->dec;
+  if (dec.videoW <= 0 || dec.videoH <= 0 || dec.bgra.empty()) return;
+  BuildMask(dec.bgra.data(), dec.videoW, dec.videoH, pet.windowW,
             pet.windowH, pet.windowW >= 480 ? 512 : 384,
             pet.windowW >= 480 ? 288 : 216, pet.flip, 16, 2,
             &pet.maskResult);
@@ -243,7 +241,6 @@ void UpdateMaskAndShape(Pet& pet) {
 }  // namespace
 
 void UploadFrame(Pet& pet) {
-  UploadVideoFrame(pet);
   UpdateMaskAndShape(pet);
 }
 
@@ -280,32 +277,27 @@ void ApplyStateToPet(Pet& pet, const core::ActionState& st) {
 bool PlayClip(Pet& pet, const std::string& name) {
   const auto it = g_byName.find(name);
   if (it == g_byName.end()) return false;
-  Stop(pet.dec);
-  if (!Open(pet.dec, g_clipsRoot + it->second)) {
-    Log("pet{} open clip failed: {}", pet.index, name.c_str());
+  const bool loop = pet.spec.loop;
+  const bool exclusive = pet.spec.kind == ActionKind::Move ||
+                         pet.spec.kind == ActionKind::Turn;
+  core::ClipInstance* inst = linuxclips::Acquire(
+      name, g_clipsRoot + it->second, loop, exclusive, pet.windowW,
+      pet.windowH);
+  if (inst == nullptr) {
+    Log("pet{} acquire clip failed: {}", pet.index, name.c_str());
+    pet.nextClipTick = NowMs() + 1000;
     return false;
   }
-  glXMakeCurrent(g_dpy, pet.win, pet.ctx);
-  InitTexture(pet);
+  core::ClipInstance* old = pet.clip;
+  pet.clip = inst;
   // loop 类动作（drag 反馈、睡觉循环段）在 EOF 后 seek 循环；
   // 其余播完即停在最后一帧，由状态机按 eof 切段。
-  pet.dec.loop = pet.spec.loop;
-  Start(pet.dec);
-  bool firstFrame = false;
-  for (int i = 0; i < 40; ++i) {
-    if (TakeFrame(pet.dec)) {
-      firstFrame = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-
   pet.currentClip = name;
   pet.frameCount = 0;
   // 解码线程按平均 fps 调度，Tick 是固定 16ms；两者不同步，
   // 所以用「实际呈现的视频帧数」当状态机时钟（与 Win32 端一致）。
-  const double fps = pet.dec.fps > 0 ? pet.dec.fps : 30.0;
-  pet.clipFrames = std::max(1, pet.dec.clipFrames - 1);
+  pet.clipFrames = inst->clipFrames;
+  const double fps = inst->fps > 0 ? inst->fps : 30.0;
   pet.playDurationMs = static_cast<int>(pet.clipFrames * 1000.0 / fps);
   pet.playStartTick = NowMs();
 
@@ -349,10 +341,18 @@ bool PlayClip(Pet& pet, const std::string& name) {
   }
   // 换动作后必须重算区域，否则旧掩码会裁掉新动作。
   pet.regionMask.clear();
-  pet.forceRegionFrames = pet.dec.clipFrames;
-  UploadFrame(pet);
+  pet.forceRegionFrames = 4;
+  UpdateMaskAndShape(pet);
   // 首帧也算一帧，之后由 Tick 的 TakeFrame 累加。
-  pet.playedFrames = firstFrame ? 1 : 0;
+  pet.playedFrames = inst->playedFrames;
+  // 新实例可能与旧实例相同（loop 段复用）：此时不能释放/隐藏，
+  // 否则引用数被多减一次，甚至会把仍被本宠物使用的实例销毁。
+  if (old != nullptr && old != inst) {
+    linuxclips::SetVisible(old, false);
+    linuxclips::Release(old);
+  }
+  linuxclips::SetVisible(inst, true);
+  pet.lastStamp = 0;  // 新实例的首帧也要被本宠物消费一次
   Log("pet{} play clip: {} tick={} dur={}ms frames={}", pet.index,
       name.c_str(), static_cast<long long>(pet.playStartTick),
       pet.playDurationMs, pet.clipFrames);
@@ -378,18 +378,14 @@ bool PlayAction(Pet& pet, const ActionSpec& spec) {
 
 // 片段结束：loop 每圈重置时钟；其余由 core 统一决策切段。
 void OnClipEnded(Pet& pet, int64_t nowMs, bool stalled) {
-  if (pet.spec.loop && !stalled) {
-    pet.playedFrames = 0;
-    pet.moveLastFrames = 0;
-    pet.moveDone = 0;
-    pet.playStartTick = nowMs;
-    return;
-  }
   core::ActionState st = StateOf(pet);
   const ActionSpec next = core::NextActionAfterEnd(st, nowMs, stalled);
   ApplyStateToPet(pet, st);
   if (next.name.empty()) return;
-  if (!PlayAction(pet, next)) pet.playStartTick = nowMs;
+  if (!PlayAction(pet, next)) {
+    pet.nextClipTick = nowMs + 1000;
+    Log("pet{} switch to {} failed, retry in 1s", pet.index, next.name.c_str());
+  }
 }
 
 void ToggleSleep(Pet& pet) {
@@ -430,9 +426,9 @@ void Tick(Pet& pet) {
       tickNow - g_startTick < 1500 && pet.frameCount % 15 == 0) {
     WindowAbsPos(pet.win, &pet.posX, &pet.posY);
   }
-  if (TakeFrame(pet.dec)) {
-    UploadVideoFrame(pet);
-    ++pet.playedFrames;  // 只在真正呈现一帧时推进视频时钟
+  if (pet.clip != nullptr && pet.clip->frameStamp != pet.lastStamp) {
+    pet.lastStamp = pet.clip->frameStamp;
+    pet.playedFrames = pet.clip->playedFrames;  // 只在真正呈现一帧时推进视频时钟
     UpdateMaskAndShape(pet);
   }
 
@@ -596,8 +592,7 @@ void Tick(Pet& pet) {
   // 视频播完
   // 解码卡死时用墙钟兜底，避免窗口一直停在同一帧。
   const int64_t nowMs = NowMs();
-  const bool ended = pet.dec.eof.load() ||
-                     (pet.clipFrames > 0 && frames >= pet.clipFrames);
+  const bool ended = (pet.clip != nullptr) ? pet.clip->ended : false;
   const bool stalled =
       pet.playDurationMs > 0 &&
       nowMs - pet.playStartTick >
@@ -709,13 +704,17 @@ void CreatePet(int index) {
     WindowAbsPos(pet->win, &pet->posX, &pet->posY);
   }
 
-  pet->ctx = glXCreateContext(g_dpy, g_visual, g_shareCtx, True);
+  pet->ctx = (g_fbConfig != nullptr)
+                 ? glXCreateNewContext(g_dpy, g_fbConfig, GLX_RGBA_TYPE,
+                                       g_shareCtx, True)
+                 : glXCreateContext(g_dpy, g_visual, g_shareCtx, True);
   if (pet->ctx == nullptr) {
     Log("pet{} create gl context failed", index);
     XDestroyWindow(g_dpy, pet->win);
     return;
   }
   if (g_shareCtx == nullptr) g_shareCtx = pet->ctx;
+  linuxclips::SetGLWindow(pet->win);
   Log("pet{} window+ctx ok", index);
   if (glXMakeCurrent(g_dpy, pet->win, pet->ctx) == False) {
     // make-current 失败后建 shader/贴图都作用在错误 context 上，

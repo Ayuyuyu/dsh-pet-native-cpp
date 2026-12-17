@@ -34,6 +34,7 @@
 #include "core/paths.h"
 #include "core/physics.h"
 #include "core/util.h"
+#include "platform/linux/linux_clip_pool.h"
 #include "platform/linux/linux_pet_ops.h"
 #include "platform/linux/linux_render.h"
 #include "platform/linux/linux_state.h"
@@ -64,11 +65,6 @@ namespace {
 void ReleasePetGL(Pet& p) {
   if (p.ctx == nullptr) return;
   glXMakeCurrent(g_dpy, p.win, p.ctx);
-  if (p.tex != 0) {
-    glDeleteTextures(1, &p.tex);
-    p.tex = 0;
-  }
-
   // 必须在销毁 p.ctx 之前定好新宿主与 program 的去留。
   GLXContext newShare = nullptr;
   if (p.ctx == g_shareCtx) {
@@ -95,8 +91,9 @@ void ReleasePetGL(Pet& p) {
 void ReleaseAllPets() {
   for (size_t i = 0; i < g_pets.size(); ++i) {
     Pet& p = *g_pets[i];
-    Stop(p.dec);
-    Close(p.dec);
+    linuxclips::SetVisible(p.clip, false);
+    linuxclips::Release(p.clip);
+    p.clip = nullptr;
     ReleasePetGL(p);
     if (p.win != 0) {
       XDestroyWindow(g_dpy, p.win);
@@ -390,8 +387,9 @@ int main(int argc, char** argv) {
         ++i;
         continue;
       }
-      Stop(p->dec);
-      Close(p->dec);
+      linuxclips::SetVisible(p->clip, false);
+      linuxclips::Release(p->clip);
+      p->clip = nullptr;
       ReleasePetGL(*p);
       if (p->win) XDestroyWindow(g_dpy, p->win);
       Log("pet{} closed", p->index);
@@ -428,6 +426,7 @@ int main(int argc, char** argv) {
     // 菜单失焦 / 菜单外点击检测（内部 50ms 节流，避免每帧两次 X round-trip）。
     UpdateMenu(now);
     if (now >= nextTick) {
+      linuxclips::UpdateAll();
       for (const auto& p : g_pets) Tick(*p);
       // 按累计时间推进：负载高时 nextTick 落后较多也不把物理放慢，
       // 但落后超过一帧就丢弃积压，避免恢复时突然连跑几十个 Tick。
@@ -442,6 +441,7 @@ int main(int argc, char** argv) {
   // 先停线程、释放 GL 资源，再销毁 context 与窗口；
   // 之后 g_pets 析构时 DecodeState 会幂等地再 Stop/Close 一次。
   ReleaseAllPets();
+  linuxclips::StopAll();
   CloseDisplayResources();
   return 0;
 }

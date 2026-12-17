@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "core/log.h"
+#include "platform/linux/linux_clip_pool.h"
 #include "platform/linux/linux_util.h"
 
 #ifndef GL_BGRA
@@ -102,7 +103,6 @@ GLuint BuildProgram() {
 // 有合成器：32 位 ARGB 窗口，靠 alpha 混合透明。
 // 无合成器：24 位窗口 + ShapeBounding 裁剪（硬边，但能显示）。
 bool InitVisual() {
-  static XVisualInfo info{};
   // 合成器 selection 名随 screen 变化：多显示器环境下不能写死 S0。
   char cm_name[32] = {};
   std::snprintf(cm_name, sizeof(cm_name), "_NET_WM_CM_S%d", g_screen);
@@ -122,72 +122,69 @@ bool InitVisual() {
   if (st == Success && data != nullptr) g_hasWm = true;
   Log("compositor: {} wm: {}", g_hasCompositor ? 1 : 0, g_hasWm ? 1 : 0);
 
-  if (g_hasCompositor &&
-      XMatchVisualInfo(g_dpy, g_screen, 32, TrueColor, &info)) {
-    // info 是 static 局部变量，不归 X 所有：退出时绝不能 XFree。
-    g_visual = &info;
-    g_visualOwned = false;
-    g_cmap = XCreateColormap(g_dpy, g_root, g_visual->visual, AllocNone);
-    Log("visual depth=32 (ARGB)");
-    return true;
+  // 必须用 FBConfig 显式要求 alpha 通道：XMatchVisualInfo 只按 visual 深度
+  // 挑选，GLX 并不保证 32 位 visual 的 framebuffer 真的带 8 位 alpha。
+  // 缺 alpha 时透明区会被写成不透明黑，在合成器下表现为整块黑色背景。
+  const int fbAttribs[] = {GLX_X_RENDERABLE, True,
+                           GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
+                           GLX_RENDER_TYPE,   GLX_RGBA_BIT,
+                           GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR,
+                           GLX_RED_SIZE,      8,
+                           GLX_GREEN_SIZE,    8,
+                           GLX_BLUE_SIZE,     8,
+                           GLX_ALPHA_SIZE,    g_hasCompositor ? 8 : 0,
+                           GLX_DOUBLEBUFFER,  True,
+                           None};
+  int count = 0;
+  GLXFBConfig* configs =
+      glXChooseFBConfig(g_dpy, g_screen, fbAttribs, &count);
+  if (configs != nullptr && count > 0) {
+    // 有合成器时窗口必须是 depth=32 的 ARGB visual，否则 KWin 会把整窗
+    // 当不透明处理（透明区显示黑块）。同时 FBConfig 要带 8 位 alpha。
+    int best = -1;
+    for (int i = 0; i < count; ++i) {
+      XVisualInfo* vi = glXGetVisualFromFBConfig(g_dpy, configs[i]);
+      if (vi == nullptr) continue;
+      const bool depthOk = !g_hasCompositor || vi->depth == 32;
+      int alpha = 0;
+      glXGetFBConfigAttrib(g_dpy, configs[i], GLX_ALPHA_SIZE, &alpha);
+      XFree(vi);
+      if (depthOk && alpha >= 8) {
+        best = i;
+        break;
+      }
+    }
+    if (best >= 0) {
+      g_fbConfig = configs[best];
+      g_visual = glXGetVisualFromFBConfig(g_dpy, g_fbConfig);
+      g_visualOwned = true;  // glXGetVisualFromFBConfig 返回 X 分配的内存
+    }
   }
-
-  int attribs[] = {GLX_RGBA,        GLX_DOUBLEBUFFER, GLX_RED_SIZE,   8,
-                   GLX_GREEN_SIZE,  8,                GLX_BLUE_SIZE,  8,
-                   None};
-  g_visual = glXChooseVisual(g_dpy, g_screen, attribs);
+  if (configs != nullptr) XFree(configs);
+  if (g_visual == nullptr && g_hasCompositor) {
+    // 回退：FBConfig 没找到 depth=32+alpha 的组合时，仍用 32 位 ARGB visual
+    // 建窗口（context 走旧式 glXCreateContext），至少不会因找不到而黑屏。
+    static XVisualInfo fallback{};
+    if (XMatchVisualInfo(g_dpy, g_screen, 32, TrueColor, &fallback)) {
+      g_visual = &fallback;
+      g_visualOwned = false;
+      g_fbConfig = nullptr;
+    }
+  }
   if (g_visual == nullptr) {
-    Log("glXChooseVisual failed");
+    Log("no usable GLX visual (need depth=32 + alpha=8 with compositor)");
     return false;
   }
-  g_visualOwned = true;  // 这条路径是 X 分配的，退出时要 XFree
   g_cmap = XCreateColormap(g_dpy, g_root, g_visual->visual, AllocNone);
-  Log("visual depth={} (no compositor, shape clip)", g_visual->depth);
+  int alphaBits = 0;
+  if (g_fbConfig != nullptr) {
+    glXGetFBConfigAttrib(g_dpy, g_fbConfig, GLX_ALPHA_SIZE, &alphaBits);
+  }
+  Log("visual depth={} fbconfig alpha bits={}", g_visual->depth, alphaBits);
   return true;
 }
 
-void InitTexture(Pet& pet) {
-  // texture 是 per-context 对象，上传前必须在自己的 GLX context 上。
-  if (glXMakeCurrent(g_dpy, pet.win, pet.ctx) == False) {
-    Log("pet{} make current failed in InitTexture", pet.index);
-    return;
-  }
-  if (pet.tex != 0 && pet.texW == pet.dec.videoW &&
-      pet.texH == pet.dec.videoH) {
-    return;  // 尺寸没变：纹理可复用，切段不再重建 GPU 资源
-  }
-  if (pet.tex != 0) {
-    glDeleteTextures(1, &pet.tex);
-    pet.tex = 0;
-  }
-  glGenTextures(1, &pet.tex);
-  glBindTexture(GL_TEXTURE_2D, pet.tex);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, pet.dec.videoW, pet.dec.videoH, 0,
-               GL_BGRA, GL_UNSIGNED_BYTE, nullptr);
-  pet.texW = pet.dec.videoW;
-  pet.texH = pet.dec.videoH;
-}
 
-void UploadVideoFrame(Pet& pet) {
-  if (pet.tex == 0 || pet.dec.bgra.empty()) return;
-  // 上一只宠物的 Render 留下的 context 未必是这一只的；显式切换，
-  // 避免关闭宠物解绑 context 后紧接的一帧上传被丢弃。
-  if (glXMakeCurrent(g_dpy, pet.win, pet.ctx) == False) {
-    Log("pet{} make current failed in UploadVideoFrame", pet.index);
-    return;
-  }
-  if (pet.dec.videoW != pet.texW || pet.dec.videoH != pet.texH) {
-    InitTexture(pet);
-    if (pet.tex == 0) return;
-  }
-  glBindTexture(GL_TEXTURE_2D, pet.tex);
-  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, pet.dec.videoW, pet.dec.videoH,
-                  GL_BGRA, GL_UNSIGNED_BYTE, pet.dec.bgra.data());
-}
 
 void Render(Pet& pet) {
   glXMakeCurrent(g_dpy, pet.win, pet.ctx);
@@ -205,7 +202,7 @@ void Render(Pet& pet) {
               g_debug ? 1.0f : 0.0f);
   glUniform1i(glGetUniformLocation(g_prog, "uTex"), 0);
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, pet.tex);
+  glBindTexture(GL_TEXTURE_2D, linuxclips::TextureOf(pet.clip));
   glEnableVertexAttribArray(0);
   const GLfloat verts[8] = {-1.0f, -1.0f, 1.0f, -1.0f,
                             -1.0f, 1.0f,  1.0f, 1.0f};
@@ -228,8 +225,8 @@ void Render(Pet& pet) {
       if ((buf[i * 4] | buf[i * 4 + 1] | buf[i * 4 + 2]) != 0) ++colored;
     }
     Log("readback opaque={}/{} colored={} center={},{},{},{} (gl err {})",
-        opaque, pixels, colored, buf[(pet.windowH / 2 * pet.windowW +
-                                      pet.windowW / 2) * 4 + 0],
+        opaque, pixels, colored,
+        buf[(pet.windowH / 2 * pet.windowW + pet.windowW / 2) * 4 + 0],
         buf[(pet.windowH / 2 * pet.windowW + pet.windowW / 2) * 4 + 1],
         buf[(pet.windowH / 2 * pet.windowW + pet.windowW / 2) * 4 + 2],
         buf[(pet.windowH / 2 * pet.windowW + pet.windowW / 2) * 4 + 3],

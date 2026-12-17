@@ -9,6 +9,7 @@
 #include <GL/glx.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/Xutil.h>
 
 #include <cstdint>
 #include <memory>
@@ -19,6 +20,7 @@
 #include "core/config.h"
 #include "core/decode.h"
 #include "core/mask.h"
+#include "core/clip_pool.h"
 
 // X11 / GLX 的进程级状态。
 extern Display* g_dpy;
@@ -26,9 +28,11 @@ extern int g_screen;
 extern Window g_root;
 extern GLuint g_prog;
 extern XVisualInfo* g_visual;
-// g_visual 是否由 X 分配（glXChooseVisual）需要 XFree；
-// 有合成器时它指向 InitVisual 里的 static XVisualInfo，绝不能释放。
+// g_visual 由 glXGetVisualFromFBConfig / glXChooseVisual 分配，退出时 XFree。
 extern bool g_visualOwned;
+// 带 alpha 通道的 GLX 配置：有合成器时必须用它建 context，
+// 否则 32 位 visual 的 framebuffer 没有 alpha，透明区会渲染成不透明黑块。
+extern GLXFBConfig g_fbConfig;
 extern Colormap g_cmap;
 extern GLXContext g_shareCtx;
 extern bool g_hasCompositor;
@@ -56,11 +60,9 @@ struct Pet {
   GLXContext ctx = nullptr;
   int windowW = 384;
   int windowH = 216;
-  GLuint tex = 0;
-  int texW = 0;  // tex 的实际尺寸：尺寸不变时复用纹理，避免每次切段重建
-  int texH = 0;
+  core::ClipInstance* clip = nullptr;
+  unsigned lastStamp = 0;
 
-  core::DecodeState dec;
   core::MaskResult maskResult;
   std::vector<char> regionMask;
   int forceRegionFrames = 0;

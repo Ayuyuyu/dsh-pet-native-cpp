@@ -1,7 +1,7 @@
-// core::ClipPool 的 Linux 适配层：GL 纹理的创建/上传/销毁通过回调注入。
-// 注意：当前 Linux 帧管线仍按 Pet 各自的 DecodeState 运行；本适配层为
-// 共享池接入提供完整实现，切换帧管线时只需把 PlayClip 改为 Acquire/Release。
+// core::ClipPool 的 Linux 适配层：GL 纹理的创建/上传/销毁通过回调注入，
+// 帧管线通过这里的 Acquire/Release/UpdateAll 共享实例。
 #include <GL/gl.h>
+#include <GL/glx.h>
 
 #include <cstdint>
 #include <memory>
@@ -9,13 +9,13 @@
 
 #include "core/clip_pool.h"
 #include "core/log.h"
+#include "platform/linux/linux_state.h"
 
 #ifndef GL_BGRA
 #define GL_BGRA 0x80E1
 #endif
 
 namespace linuxclips {
-namespace {
 
 struct GlClipTexture {
   GLuint tex = 0;
@@ -23,11 +23,18 @@ struct GlClipTexture {
   int h = 0;
 };
 
+namespace {
+
+Window s_glWin = 0;
+
 GlClipTexture& GlTex(core::ClipInstance& inst) {
   return *static_cast<GlClipTexture*>(inst.texture);
 }
 
 bool CreateTexture(core::ClipInstance& inst, int w, int h, int, int) {
+  if (s_glWin != 0 && g_shareCtx != nullptr) {
+    glXMakeCurrent(g_dpy, s_glWin, g_shareCtx);
+  }
   auto tex = std::make_unique<GlClipTexture>();
   tex->w = w;
   tex->h = h;
@@ -46,6 +53,9 @@ bool CreateTexture(core::ClipInstance& inst, int w, int h, int, int) {
 
 bool UploadVideo(core::ClipInstance& inst, const uint8_t* bgra, int w, int h) {
   if (inst.texture == nullptr) return false;
+  if (s_glWin != 0 && g_shareCtx != nullptr) {
+    glXMakeCurrent(g_dpy, s_glWin, g_shareCtx);
+  }
   GlClipTexture& tex = GlTex(inst);
   if (w != tex.w || h != tex.h) return false;
   glBindTexture(GL_TEXTURE_2D, tex.tex);
@@ -60,6 +70,9 @@ void UploadMask(core::ClipInstance&, const char*, int, int) {
 
 void DestroyTexture(core::ClipInstance& inst) {
   if (inst.texture == nullptr) return;
+  if (s_glWin != 0 && g_shareCtx != nullptr) {
+    glXMakeCurrent(g_dpy, s_glWin, g_shareCtx);
+  }
   GlClipTexture& tex = GlTex(inst);
   if (tex.tex != 0) glDeleteTextures(1, &tex.tex);
   delete &tex;
@@ -90,5 +103,14 @@ void SetVisible(core::ClipInstance* inst, bool visible) {
 void UpdateAll() { core::UpdateClips(); }
 void ResizeAll(int w, int h) { core::ResizeClips(w, h); }
 void StopAll() { core::StopAllClips(); }
+
+unsigned int TextureOf(const core::ClipInstance* inst) {
+  if (inst == nullptr || inst->texture == nullptr) return 0;
+  return static_cast<GlClipTexture*>(inst->texture)->tex;
+}
+
+void SetGLWindow(unsigned long win) {
+  if (s_glWin == 0) s_glWin = static_cast<Window>(win);
+}
 
 }  // namespace linuxclips
